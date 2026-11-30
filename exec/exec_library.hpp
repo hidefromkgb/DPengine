@@ -17,14 +17,23 @@ using bhv_id_map_t = std::unordered_map<size_t, bhv_id_desc_t>;
 
 
 class interaction_t : public no_copy_t {
+public:
+    // plural: more than one participant can interact with initiator
+    // quorum: the full participant list must interact with initiator
+    enum flags_t : uint32_t { GEN_FLAGS(plural, quorum) };
+    bool is_plural() const { return !!(flags_ & plural); }
+    bool is_quorum() const { return !!(flags_ & quorum); }
+
 private:
-    bool all_;
+    flags_t flags_;
     uint16_t proximity_;
-    uint64_t chance_;
-    const T2IV duration_; // u = duration (INT_MAX), v = reactivation delay
+    // .u = reactivation delay, the minimal guaranteed cooldown
+    // .v = the arming extension, doubled so a uniform RNG draws mean (1/p)
+    //      frames at FRM_WAIT: per-frame chance is now a non-probabilistic
+    //      trigger in (.u + RNG(.v)); (p == 0) means never arm interaction
+    const T2IV duration_;
     std::vector<bhv_id_t> initiator_;
-    std::unordered_map<lib_id_t, std::vector<bhv_id_t>>
-        targets_;
+    std::unordered_map<lib_id_t, std::vector<bhv_id_t>> targets_;
 
 public:
     class input_t {
@@ -33,7 +42,7 @@ public:
         float chance = 0.f;
         float proximity = 125.f;
         std::vector<string_t*> targets = {};
-        bool target_activation_all = false;
+        flags_t target_activation = {};
         std::vector<string_t*> bhv = {};
         float reactivation_delay = 60.f;
 
@@ -44,7 +53,7 @@ public:
         , chance(rhs.chance)
         , proximity(rhs.proximity)
         , targets(std::move(rhs.targets))
-        , target_activation_all(rhs.target_activation_all)
+        , target_activation(rhs.target_activation)
         , bhv(std::move(rhs.bhv))
         , reactivation_delay(rhs.reactivation_delay) {
             rhs.name = nullptr;

@@ -193,18 +193,19 @@ const behaviour_t &library_t::typed_bhv_internal(
     return (ig && (bhv = ig->random_bhv(seed, type))) ? *bhv : curr;
 }
 
-static bool process_activation(tokenizer_t *line, bool def) {
+static interaction_t::flags_t process_activation(
+        tokenizer_t *line, interaction_t::flags_t def) {
     next_token(line, get_remainder(line), 0, DEF_TSEP, DEF_QUOT);
     if (get_token(line).size < 2) return def;
-    // TODO: is 'any' really equivalent to 'one'? check if there are
-    //       relevant interactions where 'any' means '>1'
     switch (CHR_HASH_CL(get_token(line).str[0])) {
         default: return def;
-        case 't': return true; // [t]rue = 1
-        // [a][l]l = 1, [a]ny = 0
-        case 'a': return (CHR_HASH_CL(get_token(line).str[1]) == 'l');
-        case 'o': case 'r': case 'f': return false;
-    } // ^--- [o]ne = 0 / [r]andom = 0 / [f]alse = 0
+        case 'a': // [a][l]l = plural + quorum, [a]ny = plural
+            return (CHR_HASH_CL(get_token(line).str[1]) == 'l')
+                 ? interaction_t::plural | interaction_t::quorum
+                 : interaction_t::plural;
+        case 't': return interaction_t::plural; // [t]rue, legacy form of any
+        case 'o': case 'r': case 'f': return interaction_t::quorum;
+    } // ^--- [o]ne / [r]andom / [f]alse: single target, the quorum in itself
 }
 
 interaction_t::input_t::input_t(string_view_t str) {
@@ -218,7 +219,7 @@ interaction_t::input_t::input_t(string_view_t str) {
     for (size_t iter = 0; iter < size; iter++)
         targets.emplace_back(make_string(temp[iter]));
     free(temp);
-    target_activation_all = process_activation(line, target_activation_all);
+    target_activation = process_activation(line, interaction_t::quorum);
     size = process_array(line, &temp, DEF_TSEP, DEF_QUOT, DEF_ABGN, DEF_AEND);
     for (size_t iter = 0; iter < size; iter++)
         bhv.emplace_back(make_string(temp[iter]));
@@ -227,13 +228,18 @@ interaction_t::input_t::input_t(string_view_t str) {
             = process_float(line, reactivation_delay, DEF_TSEP, DEF_QUOT);
 }
 
+static int32_t arming_extension_from_chance(float chance) {
+    const float p = std_clamp(chance, 0.f, 1.f);
+    const float p_min = 2 * FRM_WAIT / (float)INT32_MAX;
+    return (p <= p_min) ? INT32_MAX : (int32_t)(2 * FRM_WAIT / p);
+}
+
 interaction_t::interaction_t(const input_t &in, string_view_t lib_name,
         const bhv_id_map_t &bhv_id_map)
-: all_(in.target_activation_all)
+: flags_(in.target_activation)
 , proximity_(in.proximity)
-, chance_(double((uint64_t)1 << 32) * std_clamp(in.chance, 0.f, 1.f))
-, duration_{{std::numeric_limits<decltype(duration_.x)>::max(),
-            (decltype(duration_.y))(1000.f * in.reactivation_delay)}} {
+, duration_{{(decltype(duration_.x))(1000.f * in.reactivation_delay),
+             arming_extension_from_chance(in.chance)}} {
     auto append_bhv = [&](string_view_t lib_id, bool target) {
         auto lib_id_hash = str_view_hash(lib_id, 'L');
         auto &retn = (target) ? targets_[lib_id_hash] : initiator_;
