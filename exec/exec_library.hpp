@@ -78,7 +78,17 @@ public:
     };
 
     bool is_empty() const { return initiator_.empty() || targets_.empty(); }
-
+    uint16_t proximity() const { return proximity_; }
+    T2IV duration() const { return duration_; }
+    // the most participants this interaction can field: the initiator plus one
+    // recruit per target lib when plural, else a single recruit
+    size_t max_participants() const {
+        return 1 + (is_plural() ? targets_.size() : 1);
+    }
+    const std::vector<bhv_id_t> &initiator() const { return initiator_; }
+    const std::unordered_map<lib_id_t, std::vector<bhv_id_t>> &targets() const {
+        return targets_;
+    }
     interaction_t(const input_t &in, string_view_t lib_name,
             const bhv_id_map_t &bhv_id_map);
 };
@@ -210,6 +220,8 @@ private:
 
 public:
     const behaviour_t *get(bhv_id_t id) const;
+    size_t interaction_count() const { return interactions_.size(); }
+    const interaction_t &interaction(size_t i) const { return *interactions_[i]; }
 
     const behaviour_t *next_behaviour(
             uint32_t *seed, const behaviour_t *curr) const;

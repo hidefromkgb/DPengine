@@ -8,8 +8,18 @@ class library_t;
 class behaviour_t;
 class effect_t;
 class speech_t;
+class interaction_t;
 class sprite_bank_t;
 class sprite_t;
+
+// a sprite's request to run one interaction; targets[] is a FAM
+struct interaction_ticket_t {
+    const interaction_t *def; // the interaction this ticket requests
+    int64_t due;              // when the ticket may fire
+    size_t ntargets;          // target count
+    sprite_t *initiator;      // the sprite this ticket belongs to, never null
+    sprite_t *targets[];      // the targets
+};
 
 // a slot of sprite_bank_t: empty / behaviour / effect (speeches are effects)
 class sprite_t : public no_copy_t {
@@ -24,13 +34,14 @@ private:
     using cast_t = std::unordered_map<lib_id_t, cast_vec_t>;
 
     enum flags_t : uint32_t {
-        GEN_FLAGS(left, wanteffects, effect, speech, enroute,
+        GEN_FLAGS(left, wanteffects, effect, speech, enroute, interacting,
                   asleep, dragged, hovered, controlled)
         special = asleep | dragged | hovered | controlled,
     };
 
     sprite_t *sort_;            // sorting helper
     sprite_t *parent_;          // what the sprite follows / effect belongs to
+    interaction_ticket_t *tkt_; // active ticket, valid only while interacting
     const unit_t *unit_;        // what is being animated, nullptr = empty slot
     const bhv_t *bhv_;          // what the sprite belongs to; UNIT_ if empty
     T2FV position_;             // position, Y being the sprite's lower edge
@@ -94,6 +105,9 @@ private:
     void update_behaviour(uint32_t *seed, int64_t time, T2IV area,
             const cast_t &cast, T2IV cursor, float sq_cdr);
 
+    static sprite_t *in_interaction(const interaction_ticket_t &, lib_id_t);
+    void terminate_interaction(uint32_t *seed, int64_t time);
+
     // DP's ManualControl(): 100 pixels per second, 200 on boost;
     // DP's SendToCustomDestination(): a behaviour not matching the keys,
     // moving or not, is replaced by a random one that does, neither speaking
@@ -153,6 +167,7 @@ public:
         uint32_t attr; // UFR_ flags
         uint32_t isel; // the sprite under the cursor, > INT32_MAX if none
         bool hover; // conf_t::hover, may change mid-run
+        bool interaction; // conf_t::interaction, may change mid-run
         ENGD *engd;
     };
     enum action_t { // see menu_action()
@@ -185,6 +200,8 @@ private:
     sprite_t **sprites_; // sorted on update, all cross-pointers stay valid
     T4FV *display_; // display list, refilled on each update
     sprite_t::cast_t cast_;
+    // interaction board: initiators' tickets, one per sprite-interaction pair
+    std::vector<interaction_ticket_t*> inter_board_;
 
     static uint32_t get_capacity(const selection_t &sel, bool fx, bool spk);
     sprite_t *add_behaviour(const library_t &lib, uint32_t *seed, int64_t time);
@@ -193,6 +210,13 @@ private:
     // unlike DP, entering special states deploys their effects too
     void deploy_effects(sprite_t &chr);
     void handle_input(uint32_t *seed, int64_t time, const input_t &in);
+    static T2FV sprite_center(const sprite_t &sp);
+    static bool inter_eligible(const sprite_t &sp); // idle, in no interaction
+    static bool inter_in_range(const sprite_t &a, T2FV c_b, uint16_t pr);
+    sprite_t *inter_recruit(T2FV center, int16_t proximity,
+            const sprite_t::cast_vec_t *casts, size_t n_casts) const;
+    bool inter_try_launch(
+            interaction_ticket_t &tkt, uint32_t *seed, int64_t time);
     void remove_sprite(sprite_t &chr, bool all);
     // ALL: every character of CHR's library, all set to the same state
     void toggle_sleep(uint32_t *seed, int64_t time, sprite_t &chr, bool all);

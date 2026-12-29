@@ -412,7 +412,8 @@ uint32_t engine_t::update_frame(ENGD *engd, T4FV **data, uint32_t *size,
 
     // animating the sprites
     bank.update(engc.seed_, engc.tcur_, {{{xptr, yptr}}, engc.kchr_, engc.kcmd_,
-            attr, (uint32_t)isel, !!(engc.ccur_.flgs & conf_t::hover), engd});
+            attr, (uint32_t)isel, !!(engc.ccur_.flgs & conf_t::hover),
+            !!(engc.ccur_.flgs & conf_t::interaction), engd});
     *data = bank.display(); // passing the updated sprites to the renderer
     if (auto chr = bank.menu_request())
         engc.mctl_.open_local_menu(chr->name(), bank.is_asleep(*chr),

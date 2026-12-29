@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cassert>
+#include <cstdio>
 
 #include "exec_library.hpp"
 #include "exec_prng.h"
@@ -32,19 +33,50 @@ void sprite_t::advance(int64_t time, bool reset) {
         uuid_ = uuid;
 }
 
+// the participant of TKT whose library is LIB; few participants, scan is fine
+// TODO: switch to dictionary_t lookup once it lands
+sprite_t *sprite_t::in_interaction(
+        const interaction_ticket_t &tkt, lib_id_t lib) {
+    if (tkt.initiator && tkt.initiator->lib_->id() == lib)
+        return tkt.initiator;
+    for (size_t i = 0; i < tkt.ntargets; i++)
+        if (tkt.targets[i]->lib_->id() == lib) return tkt.targets[i];
+    return nullptr;
+}
+
+void sprite_t::terminate_interaction(uint32_t *seed, int64_t time) {
+    auto drop_interacting = [](sprite_t &here) {
+        if (!here.get_flag(special)) here.next_bhv_time_ = 0;
+        here.set_flag(interacting, false);
+    };
+    drop_interacting(*tkt_->initiator);
+    for (size_t iter = 0; iter < tkt_->ntargets; iter++)
+        drop_interacting(*tkt_->targets[iter]);
+    tkt_->due = time + tkt_->def->duration().u
+              + RNG_LoadBounded(seed, tkt_->def->duration().v);
+}
+
 bool sprite_t::next_behaviour(
         uint32_t *seed, int64_t time, T2IV area, const cast_t &cast) {
-    if ((time < next_bhv_time_) || get_flag(special)) return false;
+    if (get_flag(special) || (time < next_bhv_time_)) return false;
     const auto next = lib_->next_behaviour(seed, bhv_);
     assert(next);
-    if (next->follow_target()) {
+    printf("[DBG] NEXT_BHV %s linked=%d interacting=%d\n",
+            lib_->name().str, (int)next->linked_id(),
+            (int)get_flag(interacting));
+    if (get_flag(interacting) && !(bhv_ && bhv_->linked_id()))
+        terminate_interaction(seed, time);
+    if (!next->follow_target()) {
+        parent_ = nullptr;
+    } else if (get_flag(interacting)) {
+        // follow a participant only, so a linked chain forms, not a pile-up
+        parent_ = in_interaction(*tkt_, next->follow_target());
+    } else {
         const auto target = pick_target(seed, *next, cast);
         // nobody to follow, keeping the current behaviour for another update:
         // unlike links or the very first pick, random ones can be redone later
         if (!target && bhv_ && !bhv_->linked_id()) return false;
         parent_ = target;
-    } else {
-        parent_ = nullptr;
     }
     apply_behaviour(seed, area, *next);
     next_bhv_time_ = time + bhv_->choose_duration(seed);
@@ -337,6 +369,10 @@ void sprite_t::init_behaviour(const library_t &lib, uint32_t *seed,
 void sprite_t::update_behaviour(uint32_t *seed, int64_t time, T2IV area,
         const cast_t &cast, T2IV cursor, float sq_cdr) {
     if (get_flag(effect)) return;
+    printf("[DBG] UPDATE_BHV %s time=%lld next_bhv_time=%lld "
+            "special=%d interacting=%d\n",
+            lib_->name().str, (long long)time, (long long)next_bhv_time_,
+            (int)get_flag(special), (int)get_flag(interacting));
     const bool changed = next_behaviour(seed, time, area, cast);
     const bool flipped = move_behaviour(seed, time, area, cursor, sq_cdr);
     depth_ = position_.y;
@@ -455,6 +491,7 @@ uint32_t sprite_bank_t::get_capacity(
 sprite_bank_t::~sprite_bank_t() {
     for (auto &c : cast_) free(c.second.sprites);
     for (size_t iter = capacity_; iter; free(sprites_[--iter])) {}
+    for (auto *tkt : inter_board_) free(tkt);
     free(sprites_);
     free(display_);
     free(elem_);
@@ -511,6 +548,19 @@ sprite_t *sprite_bank_t::add_behaviour(
         const library_t &lib, uint32_t *seed, int64_t time) {
     assert(shown_ < waiting_);
     auto slot = sprites_[shown_];
+    // one ticket per interaction the library can field
+    for (size_t i = 0; i < lib.interaction_count(); i++) {
+        const auto &inter = lib.interaction(i);
+        const auto cap = inter.max_participants();
+        interaction_ticket_t *tkt = (interaction_ticket_t*)realloc(
+                       nullptr, sizeof(*tkt) + cap * sizeof(sprite_t*));
+        tkt->def = &inter;
+        tkt->due = time + inter.duration().u
+                 + RNG_LoadBounded(seed, inter.duration().v);
+        tkt->ntargets = 0;
+        tkt->initiator = slot;
+        inter_board_.emplace_back(tkt);
+    }
     slot->init_behaviour(lib, seed, time, area_, cast_);
     if (slot->is_free()) return nullptr;
     shown_++;
@@ -688,6 +738,117 @@ bool sprite_bank_t::try_recycle(uint32_t iter, uint32_t if_free,
     return !(sprites[if_not] = temp)->is_free();
 }
 
+bool sprite_bank_t::inter_eligible(const sprite_t &sp) {
+    return !sp.get_flag(
+                sprite_t::interacting | sprite_t::special | sprite_t::effect);
+}
+
+T2FV sprite_bank_t::sprite_center(const sprite_t &sp) {
+    const auto center = sp.unit_->center(sp.get_flag(sprite_t::left));
+    return (T2FV){{sp.position_.x + center.x, sp.position_.y - center.y}};
+}
+
+bool sprite_bank_t::inter_in_range(const sprite_t &a, T2FV c_b, uint16_t pr) {
+    const auto c_a = sprite_center(a);
+    const T2FV dist{{c_a.x - c_b.x, c_a.y - c_b.y}};
+    return (dist.x * dist.x + dist.y * dist.y) <= (float)pr * pr;
+}
+
+// TODO: has to do for now, but this method is the FIRST & FOREMOST improvement
+//       candidate, with its murderous O(sprites) complexity
+sprite_t *sprite_bank_t::inter_recruit(T2FV center, int16_t proximity,
+        const sprite_t::cast_vec_t *casts, size_t n_casts) const {
+    for (size_t ci = 0; ci < n_casts; ci++)
+        for (size_t iter = casts[ci].size; iter; iter--) {
+            const auto sp = casts[ci].sprites[iter - 1];
+            if (inter_eligible(*sp) && inter_in_range(*sp, center, proximity))
+                return sp;
+        }
+    return nullptr;
+}
+
+bool sprite_bank_t::inter_try_launch(interaction_ticket_t &tkt,
+        uint32_t *seed, int64_t time) {
+    sprite_t &init = *tkt.initiator;
+    const interaction_t &def = *tkt.def;
+    if (time < tkt.due) return false; // not due yet
+    if (init.is_free() || !inter_eligible(init)) {
+        printf("[DBG] INELIGIBLE %s free=%d elig=%d\n", init.lib_->name().str,
+                (int)init.is_free(), (int)inter_eligible(init));
+        return false;
+    }
+    printf("[DBG] TRY_LAUNCH init=%s prox=%u quorum=%d ntargets=%zu\n",
+            init.lib_->name().str, (unsigned)def.proximity(),
+            (int)def.is_quorum(), def.targets().size());
+    // commit INIT up front: the flag makes it ineligible, so it can't recruit
+    // itself, while a second instance of its library still can
+    init.set_flag(sprite_t::interacting, true);
+    init.tkt_ = &tkt;
+    const T2FV center = sprite_center(init);
+    auto recruit = [&](const sprite_t::cast_vec_t *cands, size_t nc) {
+        if (!nc) {
+            printf("[DBG]   target: EMPTY-CAST\n");
+            return (sprite_t*)nullptr;
+        }
+        auto r = inter_recruit(center, def.proximity(), cands, nc);
+        if (!r) printf("[DBG]   target: NONE\n");
+        return r;
+    };
+    // a quorum recruits all-or-nothing, so no request holds a part while
+    // waiting, and the recruits are assigned at once, never kept
+    size_t nt = 0;
+    bool all = true;
+    if (def.is_plural()) {
+        for (const auto &target : def.targets()) {
+            std::vector<sprite_t::cast_vec_t> candidates;
+            if (const auto it = find_in_map(cast_, target.first))
+                candidates.emplace_back(*it);
+            if (auto r = recruit(candidates.data(), candidates.size()))
+                tkt.targets[nt++] = r;
+            else all = false;
+        }
+    } else { // 'one': one recruit, from any target lib
+        std::vector<sprite_t::cast_vec_t> candidates;
+        for (const auto &target : def.targets())
+            if (const auto it = find_in_map(cast_, target.first))
+                candidates.emplace_back(*it);
+        if (auto r = recruit(candidates.data(), candidates.size()))
+            tkt.targets[nt++] = r;
+        else all = false;
+    }
+    tkt.ntargets = nt;
+    // quorum requires all targets; any launches with whatever subset succeeded
+    if ((def.is_quorum()) ? !all : !nt) {
+        printf("[DBG]   FAIL all=%d picks=%zu/%zu\n", (int)all,
+                nt, def.targets().size());
+        init.set_flag(sprite_t::interacting, false); // failed, uncommit INIT
+        return false;
+    }
+    // every participant points at this ticket while it interacts, so a follow
+    // target resolves against the roster, never the whole cast
+    for (size_t i = 0; i < nt; i++) tkt.targets[i]->tkt_ = &tkt;
+    // hand each participant its starting behaviour and its group member parent;
+    // the board is done with them after this
+    auto assign = [&](sprite_t &who, const std::vector<bhv_id_t> &starts) {
+        const auto bhv
+                = who.lib_->get(starts[RNG_LoadBounded(seed, starts.size())]);
+        assert(bhv);
+        // fail loudly if there's no behaviour to work with
+        who.parent_ = (bhv->follow_target())
+                    ? sprite_t::in_interaction(tkt, bhv->follow_target())
+                    : nullptr;
+        who.set_flag(sprite_t::interacting, true);
+        who.apply_behaviour(seed, area_, *bhv);
+        who.next_bhv_time_ = time + bhv->choose_duration(seed);
+    };
+    assign(init, def.initiator());
+    for (size_t i = 0; i < nt; i++)
+        assign(*tkt.targets[i], def.targets().at(tkt.targets[i]->lib_->id()));
+    tkt.due = never; // active: not due until re-armed at interaction end
+    printf("[DBG] LAUNCHED %s picks=%zu\n", init.lib_->name().str, nt);
+    return true;
+}
+
 void sprite_bank_t::update(uint32_t *seed, int64_t time, const input_t &in) {
     const float sq_cdr = in.hover * cursor_dodge_.get() * cursor_dodge_.get();
     const auto speech_chance
@@ -696,6 +857,11 @@ void sprite_bank_t::update(uint32_t *seed, int64_t time, const input_t &in) {
     // after the input, so that drags ended there are accounted for
     if (p1_.chr) p1_.chr->do_steer(seed, area_, p1_.keys, in.kchr, in.kcmd);
     if (p2_.chr) p2_.chr->do_steer(seed, area_, p2_.keys, in.kchr, in.kcmd);
+    // before the behaviours, so input-driven special states are accounted;
+    // off pauses the board, the pending requests and arming survive it
+    for (uint32_t iter = (in.interaction) ? 0 : inter_board_.size();
+            iter < inter_board_.size(); iter++)
+        inter_try_launch(*inter_board_[iter], seed, time);
     // behaviours first, as followers need updated positions
     for (uint32_t iter = 0; iter < shown_; iter++) {
         auto &chr = *sprites_[iter];
