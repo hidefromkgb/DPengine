@@ -172,6 +172,9 @@ private:
             // fallback), else the final mouseover list (hence after fallback)
             if (bhv[dragged].empty()) bhv[dragged] = bhv[sleeping];
             if (bhv[sleeping].empty()) bhv[sleeping] = fb;
+            // stationary stands in with the dedicated mouseover list, taken
+            // before the fallback below as the idle fb may hold sleeping
+            if (bhv[stationary].empty()) bhv[stationary] = bhv[mouseover];
             if (bhv[mouseover].empty()) bhv[mouseover] = fb;
             if (bhv[dragged].empty()) bhv[dragged] = bhv[mouseover];
         }
