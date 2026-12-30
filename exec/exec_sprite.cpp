@@ -44,14 +44,17 @@ sprite_t *sprite_t::in_interaction(
     return nullptr;
 }
 
-void sprite_t::terminate_interaction(uint32_t *seed, int64_t time) {
-    auto drop_interacting = [](sprite_t &here) {
-        if (!here.get_flag(special)) here.next_bhv_time_ = 0;
+void sprite_t::terminate_interaction(
+        uint32_t *seed, int64_t time, bool force_clear) {
+    auto drop_interacting = [](sprite_t &here, bool force_clear) {
+        const bool is_special = here.get_flag(special);
+        if (force_clear) *((is_special) ? &here.resume_ : &here.bhv_) = nullptr;
+        if (!is_special) here.next_bhv_time_ = 0;
         here.set_flag(interacting, false);
     };
-    drop_interacting(*tkt_->initiator);
+    drop_interacting(*tkt_->initiator, force_clear);
     for (size_t iter = 0; iter < tkt_->ntargets; iter++)
-        drop_interacting(*tkt_->targets[iter]);
+        drop_interacting(*tkt_->targets[iter], force_clear);
     tkt_->due = time + tkt_->def->duration().u
               + RNG_LoadBounded(seed, tkt_->def->duration().v);
 }
@@ -65,7 +68,7 @@ bool sprite_t::next_behaviour(
             lib_->name().str, (int)next->linked_id(),
             (int)get_flag(interacting));
     if (get_flag(interacting) && !(bhv_ && bhv_->linked_id()))
-        terminate_interaction(seed, time);
+        terminate_interaction(seed, time, false);
     if (!next->follow_target()) {
         parent_ = nullptr;
     } else if (get_flag(interacting)) {
@@ -134,15 +137,21 @@ void sprite_t::drop_special(
     assert(state && ((special & state) == state));
     if (!set_flag(state, false)) return; // STATE was reset already, exit early
     if (get_flag(special)) return; // still in another special state
-    // PARENT_ is still RESUME_'s target, has_target() ignored it until now
-    apply_behaviour(seed, area, *resume_);
-    next_bhv_time_ = time + bhv_->choose_duration(seed); // overwrites RESUME_
     curr_frame_ = UINT32_MAX; // restarted by the next update_behaviour()
+    if (!resume_) {
+        bhv_ = nullptr;
+    } else {
+        // PARENT_ is still RESUME_'s target, has_target() ignored it until now
+        apply_behaviour(seed, area, *resume_);
+        next_bhv_time_ = time + bhv_->choose_duration(seed); // clobbers RESUME_
+    }
 }
 
 void sprite_t::set_sleep(uint32_t *seed, int64_t time, T2IV area, bool on) {
     if (on == get_flag(asleep)) return;
     if (on) { // sleep overrides hover, while drag keeps going
+        // TODO: a dragged ex-interacting sprite has RESUME_ == nullptr;
+        //       base_bhv() gonna crash if sleep gets initiated mid-drag
         pick_special(seed, area, asleep, lib_->sleep_bhv(seed, base_bhv()));
     } else if (get_flag(dragged)) { // woke up mid-drag
         drop_special(seed, area, dragged, time); // only to be re-picked
@@ -159,7 +168,10 @@ void sprite_t::set_drag(
         pick_special(seed, area, dragged,
                 (keep_bhv) ? *bhv_ : lib_->drag_bhv(seed, base_bhv()));
         velocity_ = {}; // kept behaviours are not reapplied to clear velocity
-    } else if (!keep_bhv && hover) { // as in DP
+        // drag pulls a sprite (unless inactive) out of interaction, ending it
+        if (!keep_bhv && get_flag(interacting))
+            terminate_interaction(seed, time, true);
+    } else if (!keep_bhv && resume_ && hover) { // as in DP
         pick_special(seed, area, hovered, lib_->hover_bhv(seed, base_bhv()));
     }
     drop_special(seed, area, (on) ? hovered : dragged, time);
@@ -167,7 +179,8 @@ void sprite_t::set_drag(
 
 const behaviour_t *sprite_t::hover(
         uint32_t *seed, T2IV cursor, ENGD *engd) const {
-    if (get_flag(special)) return nullptr; // unlike DP, controlled ones too
+    if (get_flag(special | interacting))
+        return nullptr; // unlike DP, controlled ones too
     const auto &hover_bhv = lib_->hover_bhv(seed, *bhv_);
     // HOVER_BHV has to be under the cursor too, or it flickers in and out
     const auto prev_center = unit_->center(get_flag(left));
@@ -616,7 +629,7 @@ void sprite_bank_t::handle_input(
         grab_ = {{under->position_.x - in.cursor.x,
                   under->position_.y - in.cursor.y}};
     }
-    if (!active_ && in.hover && under
+    if (!active_ && in.hover && under && under->bhv_
             && !(held & (UFR_LBTN | UFR_MBTN | UFR_RBTN))) // no buttons held
         if (auto hover_bhv = under->hover(seed, in.cursor, in.engd))
             (active_ = under)->pick_special(
@@ -679,15 +692,22 @@ void sprite_bank_t::remove_sprite(sprite_t &chr, bool all) {
 void sprite_bank_t::toggle_sleep(
         uint32_t *seed, int64_t time, sprite_t &chr, bool all) {
     const bool on = !chr.get_flag(sprite_t::asleep);
+    auto put_to_sleep = [&](sprite_t &c) {
+        c.set_sleep(seed, time, area_, on);
+        if (on && c.get_flag(sprite_t::controlled)) // release control
+            toggle_control(seed, time, c, (&c == p1_.chr) ? p1_ : p2_);
+    };
     const auto ic = find_in_map(cast_, chr.lib_->id());
     assert(!all || ic);
     sprite_t *cs[] = {&chr};
     const sprite_t::cast_t::mapped_type one{1, cs}, *tgt = (all) ? ic : &one;
-    for (size_t iter = tgt->size; iter; ) {
-        auto c = tgt->sprites[--iter];
-        c->set_sleep(seed, time, area_, on);
-        if (on && c->get_flag(sprite_t::controlled)) // release control
-            toggle_control(seed, time, *c, (c == p1_.chr) ? p1_ : p2_);
+    for (size_t iter = tgt->size; iter; )
+        put_to_sleep(*tgt->sprites[--iter]);
+    // an interaction is a group activity: its participants sleep/wake together
+    if (chr.get_flag(sprite_t::interacting)) {
+        put_to_sleep(*chr.tkt_->initiator);
+        for (size_t i = 0; i < chr.tkt_->ntargets; i++)
+            put_to_sleep(*chr.tkt_->targets[i]);
     }
 }
 
@@ -712,6 +732,8 @@ void sprite_bank_t::toggle_control(
     // are pending, both dropped as in DP's SendToCustomDestination()
     chr.pick_special(seed, area_, sprite_t::controlled, *chr.bhv_);
     chr.set_flag(sprite_t::wanteffects, false);
+    if (chr.get_flag(sprite_t::interacting)) // taking control ends interaction
+        chr.terminate_interaction(seed, time, true);
 }
 
 void sprite_bank_t::menu_action(uint32_t *seed, int64_t time, action_t action) {

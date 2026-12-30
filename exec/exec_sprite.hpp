@@ -106,7 +106,7 @@ private:
             const cast_t &cast, T2IV cursor, float sq_cdr);
 
     static sprite_t *in_interaction(const interaction_ticket_t &, lib_id_t);
-    void terminate_interaction(uint32_t *seed, int64_t time);
+    void terminate_interaction(uint32_t *seed, int64_t time, bool force_clear);
 
     // DP's ManualControl(): 100 pixels per second, 200 on boost;
     // DP's SendToCustomDestination(): a behaviour not matching the keys,
